@@ -131,6 +131,7 @@ class EUDAConnection:
         # for file processing and information extraction
         self.rawData: dict = {}
         self.currentData: dict = {}
+        self._current_field_versions: dict[str, dict[str, tuple[datetime, datetime]]] = {}
         self.tripData: dict = {}
         try:
             if self._hass:
@@ -1598,15 +1599,24 @@ class EUDAConnection:
                     mergedByKey = {
                         element.get("key", ""): element for element in existingData
                     }
+                    field_versions = self._current_field_versions.setdefault(vin, {})
                     for element in dataFromFile.get("Data", []):
                         key = element.get("key", "")
-                        existingElement = mergedByKey.get(key)
-                        if existingElement is not None:
-                            existingTimestamp = existingElement.get("timestampUtc", "")
-                            newTimestamp = element.get("timestampUtc", "")
-                            if existingTimestamp and newTimestamp and existingTimestamp > newTimestamp:
-                                # Keep the newer value for this specific field.
-                                continue
+                        try:
+                            field_timestamp = datetime.fromisoformat(
+                                element.get("timestampUtc") or ""
+                            )
+                            if field_timestamp.tzinfo is None:
+                                field_timestamp = field_timestamp.replace(tzinfo=timezone.utc)
+                        except (TypeError, ValueError):
+                            field_timestamp = timeStamp
+
+                        # Use the file date for fields without their own timestamp,
+                        # and prefer the newer file when measurement times tie.
+                        version = (field_timestamp, timeStamp)
+                        if key in field_versions and field_versions[key] > version:
+                            continue
+                        field_versions[key] = version
                         mergedByKey[key] = element
                     self.currentData[vin]["Data"] = list(mergedByKey.values())
                     if (

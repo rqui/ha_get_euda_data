@@ -19,7 +19,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 
 PACKAGE_DIR = (
@@ -46,8 +46,15 @@ def _load_package():
     return module
 
 
-def _write_data_file(directory: Path, vin: str, timestamp: str, fields: dict) -> Path:
+def _write_data_file(
+    directory: Path,
+    vin: str,
+    timestamp: str,
+    fields: dict,
+    field_timestamps: dict | None = None,
+) -> Path:
     """Write a minimal EUDA-style JSON file with the given key/value fields."""
+    field_timestamps = field_timestamps or {}
     data = {
         "vin": vin,
         "user_id": "test-user",
@@ -56,7 +63,11 @@ def _write_data_file(directory: Path, vin: str, timestamp: str, fields: dict) ->
                 "key": key,
                 "dataFieldName": key,
                 "value": value,
-                "timestampUtc": timestamp,
+                **(
+                    {"timestampUtc": field_timestamps[key]}
+                    if key in field_timestamps
+                    else {}
+                ),
             }
             for key, value in fields.items()
         ],
@@ -67,6 +78,61 @@ def _write_data_file(directory: Path, vin: str, timestamp: str, fields: dict) ->
 
 
 class MergePartialEudaFilesTests(unittest.TestCase):
+    def test_out_of_order_files_without_field_timestamps(self):
+        soc = "battery_state_report.soc"
+        mileage = "mileage.value"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            vin = "TESTVEHICLE000001"
+            newer = _write_data_file(directory, vin, "20260102080000", {soc: "42"})
+            older = _write_data_file(
+                directory, vin, "20260101080000", {soc: "67", mileage: "1200"}
+            )
+            newest = _write_data_file(
+                directory, vin, "20260102090000", {mileage: "1201"}
+            )
+            fields = self._extract(newer, newest, older)
+            self.assertEqual(fields, {soc: "42", mileage: "1201"})
+
+    def test_field_timestamp_takes_precedence_over_the_file_timestamp(self):
+        soc = "battery_state_report.soc"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            vin = "TESTVEHICLE000001"
+            untimed = _write_data_file(
+                directory, vin, "20260102080000", {soc: "42"}
+            )
+            late_report = _write_data_file(
+                directory,
+                vin,
+                "20260102090000",
+                {soc: "67"},
+                {soc: "2026-01-01T08:00:00.000Z"},
+            )
+            self.assertEqual(self._extract(untimed, late_report), {soc: "42"})
+            self.assertEqual(self._extract(late_report, untimed), {soc: "42"})
+
+    def _extract(self, *paths: Path) -> dict:
+        eudaconnection = _load_package()
+        directory = paths[0].parent
+        conn = eudaconnection.EUDAConnection(
+            session=None,
+            hass=SimpleNamespace(config=SimpleNamespace(path=directory.joinpath)),
+        )
+
+        async def run():
+            with os.scandir(directory) as entries:
+                files = {entry.name: entry for entry in entries}
+            for path in paths:
+                self.assertTrue(await conn.extractInformationFromFile(files[path.name]))
+
+        asyncio.run(run())
+        vin = eudaconnection.GetVINFromFileName(paths[0].name)
+        return {
+            element["key"]: element["value"]
+            for element in conn.currentData[vin]["Data"]
+        }
+
     def test_field_missing_from_newest_file_keeps_its_last_known_value(self):
         eudaconnection = _load_package()
 
