@@ -70,7 +70,7 @@ version_info >= (3, 0) or exit("Python 3 required")
 _LOGGER = logging.getLogger(__name__)
 BRAND_CUPRA = "cupra"
 TIMEOUT = timedelta(seconds=30)
-loginInProgress = False
+_LOGIN_LOCK = asyncio.Lock()
 
 
 class EUDAConnection:
@@ -310,27 +310,21 @@ class EUDAConnection:
             return urljoin(decline_url, next_location)
 
     async def _authorize(self, client: str = BRAND_CUPRA) -> bool:
-        """ "Login" function. Authorize a certain client type and get cookies."""
+        """Serialize authorization across all EUDA connections."""
+        async with _LOGIN_LOCK:
+            return await self._authorize_locked(client)
+
+    async def _authorize_locked(self, client: str = BRAND_CUPRA) -> bool:
+        """Authorize a client and obtain cookies while holding the shared lock."""
         # Login/Authorization starts here
         try:
-            self._LOGGER.debug("Checking for concurrent logins in progress")
-
-            waitTimeExpired = datetime.now(tz=None) + timedelta(seconds=15)
-            global loginInProgress
-            while loginInProgress:
-                await asyncio.sleep(5)
-                if waitTimeExpired < datetime.now(tz=None):
-                    self._LOGGER.warning(
-                        "Waited about 15 seconds for a concurrent login to finish without success. Assuming, it has ended."
-                    )
-                    loginInProgress = False
-            loginInProgress = True
-
             self._LOGGER.debug(f"Starting authorization process for client {client}")
             req = await self._session.get(url=AUTH_OIDCONFIG)
             if req.status != 200:
-                self._LOGGER.debug(
-                    f"Get request to {AUTH_OIDCONFIG} was not successful. Response: {req}"
+                self._LOGGER.warning(
+                    "EUDA discovery returned HTTP %s from %s",
+                    req.status,
+                    urlparse(str(req.url)).netloc,
                 )
                 return False
             response_data = await req.json()
@@ -408,8 +402,10 @@ class EUDAConnection:
                     )
             if req.status != 200:
                 # self._LOGGER.debug(f'Get request to {EUDA_AUTH_OIDC} was not successful. Response: {req}')
-                self._LOGGER.debug(
-                    f"Get request to {auth_oidc} was not successful. Response: {req}"
+                self._LOGGER.warning(
+                    "Identity authorization returned HTTP %s from %s",
+                    req.status,
+                    urlparse(str(req.url)).netloc,
                 )
                 return False
             # If we need to sign in
@@ -540,85 +536,58 @@ class EUDAConnection:
                     self._LOGGER.debug("Exception occured while logging in.")
                     raise PyCupraLoginFailedException(e)
 
-            # Login at identity portal successful. Now following callback to user.html of EU Data Act portal
-            self._LOGGER.debug("Following call back to get authorisation cookies.")
+            # The EUDA callback now returns a canonical-host redirect. Follow a
+            # bounded chain and retain cookies from every callback response.
+            self._LOGGER.debug("Following callback to EU Data Act portal")
             self._clear_cookies()
+            callback_url = location
+            trusted_callback_hosts = {
+                urlparse(EUDA_BASE_URL).hostname,
+                urlparse(EUDA_CLIENT_LIST[client]["REDIRECT_URL"]).hostname,
+                "eu-data-act.vwgroup-datahub.com",
+            }
+            for _ in range(10):
+                req = await self._session.get(
+                    url=callback_url,
+                    headers=self._session_auth_headers,
+                    allow_redirects=False,
+                )
+                self._session_cookies.update(req.cookies)
+                next_location = req.headers.get("Location")
+                if req.status not in (301, 302, 303, 307, 308) or not next_location:
+                    break
 
-            req = await self._session.get(
-                url=location, headers=self._session_auth_headers, allow_redirects=False
-            )
-            if req.headers.get("Location", False):
-                ref = urljoin(str(req.url), req.headers.get("Location", ""))
-                if "error" in ref:
-                    error = parse_qs(urlparse(ref).query).get("error", "")[0]
-                    if "error_description" in ref:
-                        error = parse_qs(urlparse(ref).query).get(
-                            "error_description", ""
-                        )[0]
-                        self._LOGGER.info(f"Unable to login, {error}")
-                    else:
-                        self._LOGGER.info("Unable to login.")
-                    raise PyCupraException(error)
-                else:
-                    if self._session_fulldebug:
-                        self._LOGGER.debug(f'Got url: "{ref}"')
-                    req = await self._session.get(
-                        url=ref,
-                        headers=self._session_auth_headers,
-                        allow_redirects=False,
+                callback_url = urljoin(str(req.url), next_location)
+                parsed_callback = urlparse(callback_url)
+                if (
+                    parsed_callback.scheme != "https"
+                    or parsed_callback.hostname not in trusted_callback_hosts
+                ):
+                    self._LOGGER.error(
+                        "Rejected EUDA callback redirect to untrusted origin %s",
+                        parsed_callback.netloc,
                     )
-            # Update cookie jar
-            # if self._session_cookies != '':
-            #    self._session_cookies.update(req.cookies)
-            # else:
-            #    self._session_cookies = req.cookies
-            self._session_cookies.update(req.cookies)
+                    return False
 
-            if req.headers.get("Location", False):
-                ref = urljoin(str(req.url), req.headers.get("Location", ""))
-                if "error" in ref:
-                    error = parse_qs(urlparse(ref).query).get("error", "")[0]
-                    if "error_description" in ref:
-                        error = parse_qs(urlparse(ref).query).get(
-                            "error_description", ""
-                        )[0]
-                        self._LOGGER.info(f"Unable to login, {error}")
-                    else:
-                        self._LOGGER.info("Unable to login.")
-                    raise PyCupraException(error)
-                else:
-                    if self._session_fulldebug:
-                        self._LOGGER.debug(f'Got url: "{ref}"')
-                    req = await self._session.get(
-                        url=ref,
-                        headers=self._session_auth_headers,
-                        allow_redirects=False,
+                callback_error = parse_qs(parsed_callback.query).get(
+                    "error", [None]
+                )[0]
+                if callback_error:
+                    self._LOGGER.warning(
+                        "EUDA callback returned OAuth error %s", callback_error
                     )
-
-            if req.headers.get("Location", False):
-                ref = urljoin(str(req.url), req.headers.get("Location", ""))
-                if "error" in ref:
-                    error = parse_qs(urlparse(ref).query).get("error", "")[0]
-                    if "error_description" in ref:
-                        error = parse_qs(urlparse(ref).query).get(
-                            "error_description", ""
-                        )[0]
-                        self._LOGGER.info(f"Unable to login, {error}")
-                    else:
-                        self._LOGGER.info("Unable to login.")
-                    raise PyCupraException(error)
-                else:
-                    if self._session_fulldebug:
-                        self._LOGGER.debug(f'Got url: "{ref}"')
-                    req = await self._session.get(
-                        url=ref,
-                        headers=self._session_auth_headers,
-                        allow_redirects=False,
-                    )
+                    return False
+            else:
+                self._LOGGER.warning(
+                    "EUDA callback exceeded the 10-redirect limit"
+                )
+                return False
 
             if req.status != 200:
-                self._LOGGER.debug(
-                    f"Walking through redirects was not successful. Response: {req}"
+                self._LOGGER.warning(
+                    "EUDA callback returned HTTP %s from %s",
+                    req.status,
+                    urlparse(str(req.url)).netloc,
                 )
                 return False
         except PyCupraEULAException:
@@ -645,20 +614,13 @@ class EUDAConnection:
             )
             raise
         except TypeError:
-            self._LOGGER.warning(
-                self.anonymise(
-                    f'Login failed for {self._session_auth_username}. The server might be temporarily unavailable, try again later. If the problem persists, verify your account at your local SEAT/Cupra site, e.g. "https://cupraofficial.se/"'
-                )
-            )
+            self._LOGGER.warning("EUDA authorization response could not be parsed (TypeError)")
+            return False
         except Exception as error:
             self._LOGGER.error(
-                self.anonymise(
-                    f"Login failed for {self._session_auth_username}, {error}"
-                )
+                "EUDA authorization aborted with %s", type(error).__name__
             )
-            loginInProgress = False
             return False
-        loginInProgress = False
         return True
 
     async def _signin_universal(self, response, auth_issuer: str) -> str:
